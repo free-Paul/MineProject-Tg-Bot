@@ -1,22 +1,18 @@
 import os
-from dotenv import load_dotenv
 import asyncio
 import logging
-import sqlite3
 import random
 import string
-from typing import Dict, Any, List, Tuple, Optional
+import json
+from typing import Dict, Any, List, Optional, Tuple
+from collections import defaultdict
 
+import aiosqlite
+from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, Router, F
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    FSInputFile
-)
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, FSInputFile
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-
 
 load_dotenv()
 # ---------------- CONFIG ----------------
@@ -41,162 +37,248 @@ dp.include_router(router)
 # in-memory per-user menu message (for single-message UI)
 # { tg_id: {"chat_id": ..., "message_id": ...} }
 user_menu_message: Dict[int, Dict[str, int]] = {}
-# ephemeral flows per user
-user_flow: Dict[int, Dict[str, Any]] = {}
+# per-user asyncio locks to avoid concurrent edits
+user_locks: Dict[int, asyncio.Lock] = defaultdict(lambda: asyncio.Lock())
 
-# ---------- DB ----------
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS users (
-      tg_id INTEGER PRIMARY KEY,
-      display_name TEXT,
-      team_id INTEGER
-    )""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS teams (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      creator_id INTEGER NOT NULL
-    )""")
-    conn.commit()
-    conn.close()
+# ---------- persistent flows (stored in DB) ----------
+# We'll persist ephemeral flows into a table `user_flows` so that a bot restart won't lose them
 
-def db_conn():
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
+# Global DB object (aiosqlite connection)
+DB: Optional[aiosqlite.Connection] = None
+
+# ---------- Helpers: DB (async) ----------
+async def init_db_connection():
+    global DB
+    DB = await aiosqlite.connect(DB_PATH)
+    await DB.execute("PRAGMA journal_mode=WAL;")  # better concurrency
+    await DB.execute("PRAGMA synchronous=NORMAL;")
+    await DB.execute("PRAGMA foreign_keys=ON;")
+    await init_db()
+
+async def init_db():
+    """Create tables if they do not exist."""
+    assert DB is not None
+    await DB.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+          tg_id INTEGER PRIMARY KEY,
+          display_name TEXT,
+          team_id INTEGER
+        )
+        """
+    )
+
+    await DB.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teams (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL,
+          creator_id INTEGER NOT NULL
+        )
+        """
+    )
+    # store user flows to survive restarts (simple JSON payload)
+    await DB.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_flows (
+          tg_id INTEGER PRIMARY KEY,
+          action TEXT,
+          payload TEXT
+        )
+        """
+    )
+    await DB.commit()
+    logger.info("DB initialized at %s", DB_PATH)
+
+
+def is_admin(tg_id: int) -> bool:
+    return tg_id == ADMIN_ID
+
+# Convenience wrapper for simple queries
+async def db_fetchone(query: str, params: tuple = ()):
+    assert DB is not None
+    cur = await DB.execute(query, params)
+    row = await cur.fetchone()
+    await cur.close()
+    return row
+
+async def db_fetchall(query: str, params: tuple = ()):
+    assert DB is not None
+    cur = await DB.execute(query, params)
+    rows = await cur.fetchall()
+    await cur.close()
+    return rows
+
+async def db_execute(query: str, params: tuple = ()):
+    assert DB is not None
+    cur = await DB.execute(query, params)
+    await cur.close()
+    return cur
+
+async def db_commit():
+    assert DB is not None
+    await DB.commit()
+
+# ---------- Utility functions ----------
 
 def generate_code(n: int = 6) -> str:
     return ''.join(random.choices(string.ascii_uppercase + string.digits, k=n))
 
-# ---------- helpers ----------
-def get_user(tg_id: int) -> Optional[Tuple[Any, ...]]:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("SELECT tg_id, display_name, team_id FROM users WHERE tg_id = ?", (tg_id,))
-    row = cur.fetchone(); conn.close()
-    return row
+# ---------- DB-backed domain functions (async) ----------
+async def get_user(tg_id: int) -> Optional[Tuple[Any, ...]]:
+    return await db_fetchone("SELECT tg_id, display_name, team_id FROM users WHERE tg_id = ?", (tg_id,))
 
-def user_has_display_name(tg_id:int) -> bool:
-    row = get_user(tg_id)
+async def user_has_display_name(tg_id: int) -> bool:
+    row = await get_user(tg_id)
     return bool(row and row[1])
 
-def user_team_id(tg_id:int):
-    row = get_user(tg_id)
+async def user_team_id(tg_id: int):
+    row = await get_user(tg_id)
     return row[2] if row else None
 
-def user_in_team(tg_id:int) -> bool:
-    return user_team_id(tg_id) is not None
+async def user_in_team(tg_id: int) -> bool:
+    return (await user_team_id(tg_id)) is not None
 
-def team_members(team_id:int) -> List[Tuple[int,str]]:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("SELECT u.tg_id, u.display_name FROM users u WHERE u.team_id = ?", (team_id,))
-    rows = cur.fetchall(); conn.close()
+async def team_members(team_id: int) -> List[Tuple[int, str]]:
+    rows = await db_fetchall("SELECT u.tg_id, u.display_name FROM users u WHERE u.team_id = ?", (team_id,))
     return rows
 
-def team_exists(team_id:int) -> bool:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("SELECT id FROM teams WHERE id = ?", (team_id,))
-    ok = cur.fetchone() is not None
-    conn.close()
-    return ok
+async def team_exists(team_id: int) -> bool:
+    row = await db_fetchone("SELECT id FROM teams WHERE id = ?", (team_id,))
+    return row is not None
 
-def create_team(title:str, creator_id:int) -> int:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("INSERT INTO teams (title, creator_id) VALUES (?, ?)", (title, creator_id))
+async def create_team(title: str, creator_id: int) -> int:
+    # Make sure title length is reasonable (characters, not bytes)
+    title = title.strip()[:60]
+    # We perform operations in a transaction to avoid races
+    assert DB is not None
+    await DB.execute("BEGIN")
+    cur = await DB.execute("INSERT INTO teams (title, creator_id) VALUES (?, ?)", (title, creator_id))
     team_id = cur.lastrowid
-    cur.execute("INSERT OR IGNORE INTO users (tg_id, display_name, team_id) VALUES (?, ?, ?)",
-                (creator_id, None, team_id))
-    cur.execute("UPDATE users SET team_id = ? WHERE tg_id = ?", (team_id, creator_id))
-    conn.commit(); conn.close()
+    await DB.execute("INSERT OR IGNORE INTO users (tg_id, display_name, team_id) VALUES (?, ?, ?)", (creator_id, None, team_id))
+    await DB.execute("UPDATE users SET team_id = ? WHERE tg_id = ?", (team_id, creator_id))
+    await db_commit()
     return team_id
 
-def add_user_if_missing(tg_id:int):
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("INSERT OR IGNORE INTO users (tg_id, display_name, team_id) VALUES (?, ?, ?)", (tg_id, None, None))
-    conn.commit(); conn.close()
+async def add_user_if_missing(tg_id: int):
+    await db_execute("INSERT OR IGNORE INTO users (tg_id, display_name, team_id) VALUES (?, ?, ?)", (tg_id, None, None))
+    await db_commit()
 
-def set_user_display_name(tg_id:int, name:str):
-    add_user_if_missing(tg_id)
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("UPDATE users SET display_name = ? WHERE tg_id = ?", (name, tg_id))
-    conn.commit(); conn.close()
+async def set_user_display_name(tg_id: int, name: str):
+    # store truncated by characters (not bytes)
+    name = name.strip()
+    if len(name) == 0:
+        return
+    safe_name = name[:40]
+    await add_user_if_missing(tg_id)
+    await db_execute("UPDATE users SET display_name = ? WHERE tg_id = ?", (safe_name, tg_id))
+    await db_commit()
 
-def set_user_team(tg_id:int, team_id:int):
-    add_user_if_missing(tg_id)
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("UPDATE users SET team_id = ? WHERE tg_id = ?", (team_id, tg_id))
-    conn.commit(); conn.close()
+async def set_user_team(tg_id: int, team_id: int):
+    await add_user_if_missing(tg_id)
+    await db_execute("UPDATE users SET team_id = ? WHERE tg_id = ?", (team_id, tg_id))
+    await db_commit()
 
-def remove_user_from_team(tg_id:int):
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("UPDATE users SET team_id = NULL WHERE tg_id = ?", (tg_id,))
-    conn.commit(); conn.close()
+async def remove_user_from_team(tg_id: int):
+    await db_execute("UPDATE users SET team_id = NULL WHERE tg_id = ?", (tg_id,))
+    await db_commit()
 
-def set_team_creator(team_id:int, new_creator_id:int):
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("UPDATE teams SET creator_id = ? WHERE id = ?", (new_creator_id, team_id))
-    conn.commit(); conn.close()
-# <<< end added
+async def set_team_creator(team_id: int, new_creator_id: int):
+    await db_execute("UPDATE teams SET creator_id = ? WHERE id = ?", (new_creator_id, team_id))
+    await db_commit()
 
-def available_teams_for_join() -> List[Tuple[int,str,int]]:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("""
-      SELECT t.id, t.title, COUNT(u.tg_id) as cnt
-      FROM teams t
-      LEFT JOIN users u ON u.team_id = t.id
-      GROUP BY t.id
-      HAVING cnt < 2
-      ORDER BY t.id
-    """)
-    rows = cur.fetchall(); conn.close()
+async def available_teams_for_join() -> List[Tuple[int, str, int]]:
+    # return id, title, cnt
+    rows = await db_fetchall(
+        """
+        SELECT t.id, t.title, COUNT(u.tg_id) as cnt
+        FROM teams t
+        LEFT JOIN users u ON u.team_id = t.id
+        GROUP BY t.id
+        HAVING cnt < 2
+        ORDER BY t.id
+        """
+    )
     return rows
 
-def get_team_title(team_id:int) -> str:
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("SELECT title FROM teams WHERE id = ?", (team_id,))
-    row = cur.fetchone(); conn.close()
+async def get_team_title(team_id: int) -> str:
+    row = await db_fetchone("SELECT title FROM teams WHERE id = ?", (team_id,))
     return row[0] if row else ""
 
+# ---------- user_flows persistence ----------
+async def set_user_flow(tg_id: int, action: str, payload: Optional[Dict[str, Any]] = None):
+    payload_text = json.dumps(payload or {})
+    await db_execute("INSERT OR REPLACE INTO user_flows (tg_id, action, payload) VALUES (?, ?, ?)", (tg_id, action, payload_text))
+    await db_commit()
+
+async def get_user_flow(tg_id: int) -> Optional[Dict[str, Any]]:
+    row = await db_fetchone("SELECT action, payload FROM user_flows WHERE tg_id = ?", (tg_id,))
+    if not row:
+        return None
+    action, payload_text = row
+    try:
+        payload = json.loads(payload_text or "{}")
+    except Exception:
+        payload = {}
+    return {"action": action, **payload}
+
+async def pop_user_flow(tg_id: int):
+    await db_execute("DELETE FROM user_flows WHERE tg_id = ?", (tg_id,))
+    await db_commit()
+
 # ---------- UI builders ----------
-def build_main_menu_for(tg_id:int) -> InlineKeyboardMarkup:
-    add_user_if_missing(tg_id)
-    has_name = user_has_display_name(tg_id)
-    in_team = user_in_team(tg_id)
+
+def build_main_menu_for(tg_id: int) -> InlineKeyboardMarkup:
+    # Note: this function is sync; it calls async checks elsewhere to decide which menu to show.
+    # We'll build a generic menu for users and rely on callers to provide correct state-aware menus.
+    kb = InlineKeyboardBuilder()
+    # caller will ensure correct buttons are present by choosing from separate builders
+    kb.button(text="📝 Регистрация (указать имя)", callback_data="menu:register")
+    kb.button(text="🏰 Создать команду", callback_data="menu:create")
+    kb.button(text="🤝 Вступить в команду", callback_data="menu:join")
+    kb.button(text="📅 Дедлайн", callback_data="menu:deadline")
+    kb.button(text="📜 Правила", callback_data="menu:rules")
+    kb.adjust(1, 1, 1, 1, 1)
+    return kb.as_markup()
+
+async def build_main_menu_dynamic(tg_id: int) -> InlineKeyboardMarkup:
+    await add_user_if_missing(tg_id)
+    has_name = await user_has_display_name(tg_id)
+    in_team = await user_in_team(tg_id)
 
     kb = InlineKeyboardBuilder()
 
     if not has_name:
         kb.button(text="📝 Регистрация (указать имя)", callback_data="menu:register")
-        kb.button(text="📅 Дедлайн", callback_data="menu:deadline")
-        kb.button(text="📜 Правила", callback_data="menu:rules")
-        kb.adjust(1,1,1)
-        return kb.as_markup()
+    else:
+        kb.button(text="✏️ Переименоваться", callback_data="menu:rename")
 
-    if not in_team:
+    if has_name and not in_team:
         kb.button(text="🏰 Создать команду", callback_data="menu:create")
         kb.button(text="🤝 Вступить в команду", callback_data="menu:join")
-        kb.button(text="📅 Дедлайн", callback_data="menu:deadline")
-        kb.button(text="📜 Правила", callback_data="menu:rules")
-        kb.adjust(1,1,1,1)
-        return kb.as_markup()
 
-    # --- пользователь В КОМАНДЕ: показываем кнопку покинуть ---
-    kb.button(text="👥 Посмотреть состав команды", callback_data="menu:my_team")
-    kb.button(text="🚪 Покинуть команду", callback_data="team:leave")   # ← кнопка покинуть
+    if in_team:
+        kb.button(text="👥 Моя команда", callback_data="menu:my_team")
+        kb.button(text="🚪 Покинуть команду", callback_data="team:leave")
+
     kb.button(text="📅 Дедлайн", callback_data="menu:deadline")
     kb.button(text="📜 Правила", callback_data="menu:rules")
-    kb.adjust(1,1,1,1)
+
+    if is_admin(tg_id):
+        kb.button(text="🛠 Админ-панель", callback_data="menu:admin")
+
+    kb.adjust(1)
     return kb.as_markup()
 
 
-def build_team_list_menu(tg_id:int) -> InlineKeyboardMarkup:
-    rows = available_teams_for_join()
+async def build_team_list_menu(tg_id: int) -> InlineKeyboardMarkup:
+    rows = await available_teams_for_join()
     kb = InlineKeyboardBuilder()
     if not rows:
         kb.button(text="Нет доступных команд", callback_data="join:none")
     else:
         for team_id, title, cnt in rows:
-            members = team_members(team_id)
+            members = await team_members(team_id)
             first = members[0][1] if members else "пусто"
             label = f"{title} — {first}"
             kb.button(text=label, callback_data=f"join:team:{team_id}")
@@ -204,20 +286,16 @@ def build_team_list_menu(tg_id:int) -> InlineKeyboardMarkup:
     kb.adjust(1)
     return kb.as_markup()
 
-def build_cancel_back():
+def build_cancel_back() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="◀️ Назад", callback_data="menu:main")
     return kb.as_markup()
 
 # ---------- helpers for message cleanup ----------
 async def _maybe_delete_callback_message(call: CallbackQuery):
-    """
-    Если callback пришёл от сообщения, которое НЕ является текущим меню — удаляем его.
-    """
     try:
         tg_id = call.from_user.id
         info = user_menu_message.get(tg_id)
-        # call.message may be None (deleted already)
         if call.message and (not info or call.message.message_id != info.get("message_id")):
             try:
                 await call.message.delete()
@@ -227,62 +305,63 @@ async def _maybe_delete_callback_message(call: CallbackQuery):
     except Exception as e:
         logger.debug("Error in _maybe_delete_callback_message: %s", e)
 
-# ---------- send_or_edit_menu ----------
-async def send_or_edit_menu(chat_id:int, tg_id:int, text:str, reply_markup:InlineKeyboardMarkup):
+# ---------- send_or_edit_menu with per-user lock ----------
+async def send_or_edit_menu(chat_id: int, tg_id: int, text: str, reply_markup: InlineKeyboardMarkup):
+    """Редактируем единственное меню пользователя, либо создаём новое.
+    Используем per-user lock, чтобы избежать гонок при быстрых кликах.
     """
-    Редактируем единственное меню пользователя, либо создаём новое.
-    Если при попытке редактирования пришлось создать новое сообщение — удаляем старое основное меню,
-    чтобы не оставлять дубликаты.
-    """
-    old_info = user_menu_message.get(tg_id)
+    lock = user_locks[tg_id]
+    async with lock:
+        old_info = user_menu_message.get(tg_id)
 
-    if old_info:
-        try:
-            await bot.edit_message_text(
-                text,
-                chat_id=old_info["chat_id"],
-                message_id=old_info["message_id"],
-                reply_markup=reply_markup,
-                parse_mode="HTML"
-            )
-            return
-        except Exception as e:
-            logger.debug("edit failed, will send new menu: %s", e)
+        if old_info:
+            try:
+                await bot.edit_message_text(
+                    text,
+                    chat_id=old_info["chat_id"],
+                    message_id=old_info["message_id"],
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+                return
+            except Exception as e:
+                logger.debug("edit failed, will send new menu: %s", e)
 
-    # send new menu
-    msg = await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
-    user_menu_message[tg_id] = {"chat_id": chat_id, "message_id": msg.message_id}
+        # send new menu
+        msg = await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        user_menu_message[tg_id] = {"chat_id": chat_id, "message_id": msg.message_id}
 
-    # try to remove previous main menu if it exists and differs
-    if old_info and (old_info.get("chat_id") != msg.chat.id or old_info.get("message_id") != msg.message_id):
-        try:
-            await bot.delete_message(old_info["chat_id"], old_info["message_id"])
-            logger.debug("Deleted previous main menu after creating new one")
-        except Exception:
-            # ignore if couldn't delete (maybe already deleted)
-            pass
+        # try to remove previous main menu if it exists and differs
+        if old_info and (old_info.get("chat_id") != msg.chat.id or old_info.get("message_id") != msg.message_id):
+            try:
+                await bot.delete_message(old_info["chat_id"], old_info["message_id"])
+                logger.debug("Deleted previous main menu after creating new one")
+            except Exception:
+                # ignore if couldn't delete (maybe already deleted)
+                pass
 
 # ---------- Handlers ----------
 @router.message(Command("start"))
-async def cmd_start(message:Message):
+async def cmd_start(message: Message):
     tg_id = message.from_user.id
-    text = ("<b>❄️ Добро пожаловать на зимний конкурс! ❄️</b>\n\n"
-            "Мы запускаем Minecraft-сервер и объявляем конкурс на лучшую постройку замка! 🏰✨")
+    text = (
+        "<b>❄️ Добро пожаловать на зимний конкурс! ❄️</b>\n\n"
+        "Мы запускаем Minecraft-сервер и объявляем конкурс на лучшую постройку замка! 🏰✨"
+    )
 
-    await send_or_edit_menu(message.chat.id, tg_id, text, build_main_menu_for(tg_id))
+    await send_or_edit_menu(message.chat.id, tg_id, text, await build_main_menu_dynamic(tg_id))
 
     try:
         await message.delete()
-    except:
+    except Exception:
         pass
 
 # Menu callbacks (all menu:* handled here, including menu:main)
 @router.callback_query(F.data.startswith("menu:"))
-async def cb_menu(call:CallbackQuery):
-    # try to remove temporary callback message if it isn't the stored main menu
+async def cb_menu(call: CallbackQuery):
     await _maybe_delete_callback_message(call)
 
-    action = call.data.split(":",1)[1]
+    action = call.data.split(":", 1)[1]
     tg_id = call.from_user.id
 
     # chat_id: prefer call.message.chat.id, fallback to stored menu chat_id or user's private chat
@@ -294,34 +373,45 @@ async def cb_menu(call:CallbackQuery):
         chat_id = info["chat_id"] if info and "chat_id" in info else tg_id
 
     if action == "register":
-        user_flow[tg_id] = {"action":"enter_name"}
-        text = "<b>Регистрация</b>\n\nОтправьте, пожалуйста, ваше имя (как вы хотите, чтобы вас называли в команде)."
+        await set_user_flow(tg_id, "enter_name", {})
+        text = "<b>Регистрация</b>\n\nОтправьте, пожалуйста, ваше имя (ник в Minecraft)."
         await send_or_edit_menu(chat_id, tg_id, text, build_cancel_back())
         await call.answer()
         return
 
     if action == "create":
-        user_flow[tg_id] = {"action":"create_team"}
-        text = "<b>Создать команду</b>\n\nОтправьте название команды (максимум 40 символов)."
+        await set_user_flow(tg_id, "create_team", {})
+        text = "<b>Создать команду</b>\n\nОтправьте название команды (максимум 60 символов)."
         await send_or_edit_menu(chat_id, tg_id, text, build_cancel_back())
         await call.answer()
         return
 
     if action == "join":
-        kb = build_team_list_menu(tg_id)
+        kb = await build_team_list_menu(tg_id)
         text = "<b>Вступить в команду</b>\n\nВыберите команду, в которую хотите вступить:"
         await send_or_edit_menu(chat_id, tg_id, text, kb)
         await call.answer()
         return
 
+    if action == "rename":
+        await set_user_flow(tg_id, "rename", {})
+        await send_or_edit_menu(
+            chat_id,
+            tg_id,
+            "<b>Переименование</b>\n\nВведите новое имя (ник в Minecraft).:",
+            build_cancel_back()
+        )
+        await call.answer()
+        return
+
     if action == "my_team":
-        team_id = user_team_id(tg_id)
+        team_id = await user_team_id(tg_id)
         if not team_id:
-            await send_or_edit_menu(chat_id, tg_id, "<b>Вы не в команде.</b>", build_main_menu_for(tg_id))
+            await send_or_edit_menu(chat_id, tg_id, "<b>Вы не в команде.</b>", await build_main_menu_dynamic(tg_id))
             await call.answer()
             return
-        members = team_members(team_id)
-        title = get_team_title(team_id)
+        members = await team_members(team_id)
+        title = await get_team_title(team_id)
         lines = [f"<b>Команда:</b> {title}\n"]
         for idx, (member_tg, display_name) in enumerate(members, start=1):
             try:
@@ -333,8 +423,7 @@ async def cb_menu(call:CallbackQuery):
         text = "\n".join(lines)
         kb = InlineKeyboardBuilder()
         kb.button(text="◀️ Назад", callback_data="menu:main")
-        # показываем кнопку "Поделиться" и "Покинуть команду"
-        if len(members) < 2 and user_team_id(tg_id) == team_id:
+        if len(members) < 2 and await user_team_id(tg_id) == team_id:
             kb.button(text="Поделиться кодом (скопировать название команды)", callback_data="team:share")
         kb.button(text="🚪 Покинуть команду", callback_data="team:leave")
         await send_or_edit_menu(chat_id, tg_id, text, kb.as_markup())
@@ -344,7 +433,7 @@ async def cb_menu(call:CallbackQuery):
     if action == "rules":
         text = (
             "<b>📜 Правила конкурса</b>\n\n"
-            "Студенты работают в командах по 2 человека. Создайте свою команду или присоеденитесь к существующей. \n"
+            "Студенты работают в командах по 2 человека. Создайте свою команду или присоединитесь к существующей. \n"
             "Построить нужно замок любого стиля: классический, средневековый, магический, снежный или что-то совершенно уникальное!\n\n"
             "⭐ Система оценки\n"
             "Победителей определяем по итогам судейства:\n"
@@ -358,12 +447,11 @@ async def cb_menu(call:CallbackQuery):
             "Оригинальность идеи\n"
             "Общая целостность постройки\n"
             "Использование различных механизмов\n\n"
-            "IP сервера и пароль выдаёт бот после регистрации. Желаем удачи!"
+            "IP сервера и пароль вы можете найти на сайте ссылка в разделе FAQ."  # добавить ссылку
         )
         await send_or_edit_menu(chat_id, tg_id, text, build_cancel_back())
         await call.answer()
         return
-
 
     if action == "deadline":
         await send_or_edit_menu(chat_id, tg_id, f"<b>{DEADLINE_TEXT}</b>", build_cancel_back())
@@ -371,7 +459,17 @@ async def cb_menu(call:CallbackQuery):
         return
 
     if action == "main":
-        await send_or_edit_menu(chat_id, tg_id, "<b>Главное меню</b>", build_main_menu_for(tg_id))
+        await send_or_edit_menu(chat_id, tg_id, "<b>Главное меню</b>", await build_main_menu_dynamic(tg_id))
+        await call.answer()
+        return
+
+    if action == "admin" and is_admin(tg_id):
+        kb = InlineKeyboardBuilder()
+        kb.button(text="👤 Пользователи", callback_data="admin:users")
+        kb.button(text="🏰 Команды", callback_data="admin:teams")
+        kb.button(text="◀️ Назад", callback_data="menu:main")
+        kb.adjust(1)
+        await send_or_edit_menu(chat_id, tg_id, "<b>🛠 Админ-панель</b>", kb.as_markup())
         await call.answer()
         return
 
@@ -380,131 +478,307 @@ async def cb_menu(call:CallbackQuery):
 
 # Dynamic join callbacks
 @router.callback_query(F.data.startswith("join:"))
-async def cb_join(call:CallbackQuery):
+async def cb_join(call: CallbackQuery):
     await _maybe_delete_callback_message(call)
 
-    parts = call.data.split(":")
+    parts = call.data.split(":" )
     tg_id = call.from_user.id
 
     # chat_id fallback:
     chat_id = call.message.chat.id if call.message and call.message.chat else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
 
     if parts[1] == "none":
-        await send_or_edit_menu(chat_id, tg_id, "<b>Нет доступных команд для вступления</b>", build_main_menu_for(tg_id))
+        await send_or_edit_menu(chat_id, tg_id, "<b>Нет доступных команд для вступления</b>", await build_main_menu_dynamic(tg_id))
         await call.answer()
         return
 
     if parts[1] == "team" and len(parts) >= 3:
-        team_id = int(parts[2])
-        if user_in_team(tg_id):
-            await send_or_edit_menu(chat_id, tg_id, "<b>Вы уже в команде.</b>", build_main_menu_for(tg_id))
+        try:
+            team_id = int(parts[2])
+        except ValueError:
+            await call.answer("Неверный идентификатор команды.", show_alert=True)
+            return
+
+        if await user_in_team(tg_id):
+            await send_or_edit_menu(chat_id, tg_id, "<b>Вы уже в команде.</b>", await build_main_menu_dynamic(tg_id))
             await call.answer()
             return
-        members = team_members(team_id)
+
+        members = await team_members(team_id)
         if len(members) >= 2:
-            await send_or_edit_menu(chat_id, tg_id, "<b>В эту команду нельзя вступить — заполнена.</b>", build_team_list_menu(tg_id))
+            await send_or_edit_menu(chat_id, tg_id, "<b>В эту команду нельзя вступить — заполнена.</b>", await build_team_list_menu(tg_id))
             await call.answer()
             return
-        if not user_has_display_name(tg_id):
-            user_flow[tg_id] = {"action":"pre_join_then_name", "team_id":team_id}
-            text = "<b>Перед вступлением укажите имя</b>\n\nОтправьте, пожалуйста, ваше имя."
+
+        if not await user_has_display_name(tg_id):
+            await set_user_flow(tg_id, "pre_join_then_name", {"team_id": team_id})
+            text = "<b>Перед вступлением укажите имя</b>\n\nОтправьте, пожалуйста, ваше имя (ник в Minecraft).."
             await send_or_edit_menu(chat_id, tg_id, text, build_cancel_back())
             await call.answer()
             return
-        set_user_team(tg_id, team_id)
-        await send_or_edit_menu(chat_id, tg_id, "<b>Вы успешно вступили в команду.</b>", build_main_menu_for(tg_id))
+
+        # perform the join inside DB transaction to avoid races
+        await DB.execute("BEGIN")
+        members = await team_members(team_id)
+        if len(members) >= 2:
+            await db_commit()
+            await send_or_edit_menu(chat_id, tg_id, "<b>В эту команду нельзя вступить — заполнена.</b>", await build_team_list_menu(tg_id))
+            await call.answer()
+            return
+
+        await set_user_team(tg_id, team_id)
+        await send_or_edit_menu(chat_id, tg_id, "<b>Вы успешно вступили в команду.</b>", await build_main_menu_dynamic(tg_id))
         await call.answer()
         return
 
     await call.answer()
 
 # Handle name/create/rename flows
-@router.message(lambda m: user_flow.get(m.from_user.id, {}).get("action") in ("enter_name", "create_team", "pre_join_then_name"))
-async def handle_flows(message:Message):
+@router.message(lambda m: True)
+async def handle_flows(message: Message):
+    """Handles messages that may be part of an ongoing flow."""
     tg_id = message.from_user.id
-    flow = user_flow.get(tg_id)
+    flow = await get_user_flow(tg_id)
+
+    # helper для безопасного удаления сообщений пользователя
+    async def safe_delete():
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
     if not flow:
-        await message.reply("Внутренняя ошибка. Попробуйте снова.")
+        if tg_id in user_menu_message:
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>Главное меню</b>",
+                await build_main_menu_dynamic(tg_id)
+            )
+            return
+
+        await message.reply("Напишите /start для начала.")
         return
+
     text = (message.text or "").strip()
     if not text:
-        await message.reply("Пустой ввод. Попробуйте ещё раз.")
+        await safe_delete()
         return
-    action = flow["action"]
 
+    action = flow.get("action")
+
+    # ================== ВВОД ИМЕНИ (РЕГИСТРАЦИЯ) ==================
     if action == "enter_name":
-        set_user_display_name(tg_id, text[:40])
-        user_flow.pop(tg_id, None)
+        name = text[:40]
+        await set_user_display_name(tg_id, name)
+        await pop_user_flow(tg_id)
 
+        await safe_delete()
+
+        # отправляем GIF
+        gif_path = os.path.join(DATA_DIR, "mcmain.gif")
         try:
-            gif = FSInputFile("mcmain.gif")  # put your GIF name here
-            await message.answer_animation(gif)
+            if os.path.exists(gif_path):
+                await message.answer_animation(FSInputFile(gif_path))
         except Exception as e:
-            print(f"Не удалось отправить GIF: {e}")
-
-        # --- отправка IP и пароля ---
-        server_ip = "192.168.0.25"
-        server_pass = "Qwerty123"
+            logger.debug("Не удалось отправить GIF: %s", e)
 
         await message.answer(
-            f"🎉 Регистрация завершена!\n\n"
-            f"🌐 IP сервера: {server_ip}\n"
-            f"🔑 Пароль: {server_pass}\n\n"
+            f"🎉 Регистрация завершена!\n"
             f"Удачной игры! ❄️"
         )
 
-        # --- возвращаем пользователя в меню ---
         await send_or_edit_menu(
             message.chat.id,
             tg_id,
-            f"Имя сохранено: <b>{text[:40]}</b>",
-            build_main_menu_for(tg_id)
+            f"Имя сохранено: <b>{name}</b>",
+            await build_main_menu_dynamic(tg_id),
         )
         return
 
+    # ================== СОЗДАНИЕ КОМАНДЫ ==================
     if action == "create_team":
-        title = text[:40] or "Без названия"
-        team_id = create_team(title, tg_id)
-        user_flow.pop(tg_id, None)
-        await send_or_edit_menu(message.chat.id, tg_id, f"Команда создана: <b>{title}</b>\nВы — капитан.", build_main_menu_for(tg_id))
+        title = (text or "Без названия")[:60]
+
+        await safe_delete()
+
+        team_id = await create_team(title, tg_id)
+        await pop_user_flow(tg_id)
+
+        await send_or_edit_menu(
+            message.chat.id,
+            tg_id,
+            f"Команда создана: <b>{title}</b>\nВы — капитан.",
+            await build_main_menu_dynamic(tg_id)
+        )
         return
 
+    # ================== ВСТУПЛЕНИЕ + ИМЯ ==================
     if action == "pre_join_then_name":
         team_id = flow.get("team_id")
-        set_user_display_name(tg_id, text[:40])
-        members = team_members(team_id)
-        if len(members) >= 2:
-            user_flow.pop(tg_id, None)
-            await send_or_edit_menu(message.chat.id, tg_id, "<b>К сожалению, команда уже заполнена.</b>", build_team_list_menu(tg_id))
+        if team_id is None:
+            await pop_user_flow(tg_id)
+            await safe_delete()
             return
-        set_user_team(tg_id, team_id)
-        user_flow.pop(tg_id, None)
-        await send_or_edit_menu(message.chat.id, tg_id, "<b>Вы успешно вступили в команду.</b>", build_main_menu_for(tg_id))
+
+        name = text[:40]
+        await set_user_display_name(tg_id, name)
+
+        await safe_delete()
+
+        # race-safe join
+        await DB.execute("BEGIN")
+        members = await team_members(team_id)
+
+        if len(members) >= 2:
+            await db_commit()
+            await pop_user_flow(tg_id)
+
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>К сожалению, команда уже заполнена.</b>",
+                await build_team_list_menu(tg_id)
+            )
+            return
+
+        await set_user_team(tg_id, team_id)
+        await pop_user_flow(tg_id)
+
+        await send_or_edit_menu(
+            message.chat.id,
+            tg_id,
+            "<b>Вы успешно вступили в команду.</b>",
+            await build_main_menu_dynamic(tg_id)
+        )
         return
+
+    # ================== ПЕРЕИМЕНОВАНИЕ ==================
+    if action == "rename":
+        name = text[:40]
+        await set_user_display_name(tg_id, name)
+        await pop_user_flow(tg_id)
+
+        await safe_delete()
+
+        await send_or_edit_menu(
+            message.chat.id,
+            tg_id,
+            f"Имя обновлено: <b>{name}</b>",
+            await build_main_menu_dynamic(tg_id),
+        )
+        return
+
+    # ================== НЕИЗВЕСТНЫЙ FLOW ==================
+    await pop_user_flow(tg_id)
+    await safe_delete()
+
+# admin!
+@router.callback_query(F.data == "admin:users")
+async def admin_users(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+
+    rows = await db_fetchall("SELECT tg_id, display_name FROM users")
+    kb = InlineKeyboardBuilder()
+
+    for tg_id, name in rows:
+        kb.button(
+            text=f"{name or 'Без имени'} ({tg_id})",
+            callback_data=f"admin:user:delete:{tg_id}"
+        )
+
+    kb.button(text="◀️ Назад", callback_data="menu:admin")
+    kb.adjust(1)
+
+    await send_or_edit_menu(
+        call.message.chat.id,
+        call.from_user.id,
+        "<b>Пользователи</b>\n\nНажмите для удаления:",
+        kb.as_markup()
+    )
+    await call.answer()
+
+@router.callback_query(F.data.startswith("admin:user:delete:"))
+async def admin_delete_user(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+
+    target_id = int(call.data.split(":")[-1])
+
+    team_id = await user_team_id(target_id)
+    await db_execute("DELETE FROM users WHERE tg_id = ?", (target_id,))
+    await db_commit()
+
+    if team_id:
+        members = await team_members(team_id)
+        if not members:
+            await db_execute("DELETE FROM teams WHERE id = ?", (team_id,))
+            await db_commit()
+
+    await call.answer("Пользователь удалён", show_alert=True)
+
+@router.callback_query(F.data == "admin:teams")
+async def admin_teams(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+
+    rows = await db_fetchall("SELECT id, title FROM teams")
+    kb = InlineKeyboardBuilder()
+
+    for team_id, title in rows:
+        kb.button(
+            text=f"{title} (ID {team_id})",
+            callback_data=f"admin:team:delete:{team_id}"
+        )
+
+    kb.button(text="◀️ Назад", callback_data="menu:admin")
+    kb.adjust(1)
+
+    await send_or_edit_menu(
+        call.message.chat.id,
+        call.from_user.id,
+        "<b>Команды</b>\n\nНажмите для удаления:",
+        kb.as_markup()
+    )
+    await call.answer()
+
+@router.callback_query(F.data.startswith("admin:team:delete:"))
+async def admin_delete_team(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+
+    team_id = int(call.data.split(":")[-1])
+
+    await db_execute("UPDATE users SET team_id = NULL WHERE team_id = ?", (team_id,))
+    await db_execute("DELETE FROM teams WHERE id = ?", (team_id,))
+    await db_commit()
+
+    await call.answer("Команда удалена", show_alert=True)
+
 
 # Allow sharing team "code" (we use title) — simple handler
 @router.callback_query(F.data == "team:share")
-async def cb_team_share(call:CallbackQuery):
+async def cb_team_share(call: CallbackQuery):
     await _maybe_delete_callback_message(call)
 
     tg_id = call.from_user.id
-    team_id = user_team_id(tg_id)
+    team_id = await user_team_id(tg_id)
     if not team_id:
         await call.answer("Вы не в команде.", show_alert=True)
         return
-    title = get_team_title(team_id)
+    title = await get_team_title(team_id)
     await call.answer("Копируйте название команды, чтобы дать партнёру.", show_alert=True)
     chat_id = call.message.chat.id if call.message and call.message.chat else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
     await send_or_edit_menu(chat_id, tg_id, f"<b>Код (название) команды:</b> {title}", build_cancel_back())
 
-# ---------- НОВЫЕ ХЕНДЛЕРЫ: покинуть команду с подтверждением ----------
+# ---------- Leave team with confirmation (race-safe) ----------
 @router.callback_query(F.data == "team:leave")
-async def cb_team_leave(call:CallbackQuery):
-    # удаляем временное callback message (если это не текущее меню)
+async def cb_team_leave(call: CallbackQuery):
     await _maybe_delete_callback_message(call)
 
     tg_id = call.from_user.id
-    team_id = user_team_id(tg_id)
+    team_id = await user_team_id(tg_id)
     if not team_id:
         await call.answer("Вы не в команде.", show_alert=True)
         return
@@ -515,82 +789,87 @@ async def cb_team_leave(call:CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="Да, выйти", callback_data="team:leave:confirm")
     kb.button(text="Отмена", callback_data="menu:main")
-    kb.adjust(1,1)
+    kb.adjust(1, 1)
 
     await send_or_edit_menu(
         chat_id,
         tg_id,
         "<b>Вы действительно хотите выйти из команды?</b>\n\nЕсли вы капитан и команда останется пустой — команда будет удалена.",
-        kb.as_markup()
+        kb.as_markup(),
     )
     await call.answer()
 
 @router.callback_query(F.data == "team:leave:confirm")
-async def cb_team_leave_confirm(call:CallbackQuery):
+async def cb_team_leave_confirm(call: CallbackQuery):
     await _maybe_delete_callback_message(call)
 
     tg_id = call.from_user.id
-    team_id = user_team_id(tg_id)
+    team_id = await user_team_id(tg_id)
     if not team_id:
         await call.answer("Вы не в команде.", show_alert=True)
-        # вернуть в главное меню
         chat_id = call.message.chat.id if call.message and call.message.chat else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
-        await send_or_edit_menu(chat_id, tg_id, "<b>Вы не в команде.</b>", build_main_menu_for(tg_id))
+        await send_or_edit_menu(chat_id, tg_id, "<b>Вы не в команде.</b>", await build_main_menu_dynamic(tg_id))
         return
 
-    # Получаем состав и creator_id
-    conn = db_conn(); cur = conn.cursor()
-    cur.execute("SELECT creator_id FROM teams WHERE id = ?", (team_id,))
-    row = cur.fetchone()
-    creator_id = row[0] if row else None
+    # perform leave in a transaction to avoid races
+    try:
+        await DB.execute("BEGIN")
+        row = await db_fetchone("SELECT creator_id FROM teams WHERE id = ?", (team_id,))
+        creator_id = row[0] if row else None
 
-    members = team_members(team_id)  # список до удаления
+        members = await team_members(team_id)  # список до удаления
 
-    # Удаляем пользователя из команды
-    remove_user_from_team(tg_id)
+        await remove_user_from_team(tg_id)
 
-    # Снова запросим состав после удаления
-    members_after = team_members(team_id)
+        members_after = await team_members(team_id)
 
-    # Если команда пуста — удаляем её
-    if len(members_after) == 0:
-        try:
-            cur.execute("DELETE FROM teams WHERE id = ?", (team_id,))
-            conn.commit()
-            logger.debug("Deleted empty team %s", team_id)
-        except Exception as e:
-            logger.debug("Failed to delete empty team: %s", e)
-    else:
-        # Если ушёл капитан — передадим роль первому оставшемуся
-        if creator_id == tg_id:
-            new_creator = members_after[0][0]  # tg_id первого оставшегося
+        if len(members_after) == 0:
             try:
-                set_team_creator(team_id, new_creator)
+                await DB.execute("DELETE FROM teams WHERE id = ?", (team_id,))
+                await db_commit()
+                logger.debug("Deleted empty team %s", team_id)
             except Exception as e:
-                logger.debug("Failed to set new creator: %s", e)
-
-    conn.close()
+                logger.debug("Failed to delete empty team: %s", e)
+                await db_commit()
+        else:
+            if creator_id == tg_id:
+                new_creator = members_after[0][0]  # tg_id первого оставшегося
+                try:
+                    await set_team_creator(team_id, new_creator)
+                except Exception as e:
+                    logger.debug("Failed to set new creator: %s", e)
+                    await db_commit()
+    except Exception as e:
+        logger.exception("Error during team leave transaction: %s", e)
+        await db_commit()
 
     chat_id = call.message.chat.id if call.message and call.message.chat else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
 
-    await send_or_edit_menu(chat_id, tg_id, "<b>Вы успешно покинули команду.</b>", build_main_menu_for(tg_id))
+    await send_or_edit_menu(chat_id, tg_id, "<b>Вы успешно покинули команду.</b>", await build_main_menu_dynamic(tg_id))
     await call.answer("Вы вышли из команды.", show_alert=True)
 
 # fallback message handler (keeps menu tidy)
 @router.message()
-async def fallback(message:Message):
+async def fallback(message: Message):
     tg_id = message.from_user.id
+    # only react in private chats to avoid noisy behavior in groups
+    if message.chat and getattr(message.chat, "type", "private") != "private":
+        return
+
     if tg_id in user_menu_message:
-        await send_or_edit_menu(message.chat.id, tg_id, "<b>Главное меню</b>", build_main_menu_for(tg_id))
+        await send_or_edit_menu(message.chat.id, tg_id, "<b>Главное меню</b>", await build_main_menu_dynamic(tg_id))
         return
     await message.reply("Напишите /start для начала.")
 
 # startup
 async def main():
-    init_db()
-    logger.info("DB initialized at %s", DB_PATH)
+    await init_db_connection()
     logger.info("Bot starting...")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if DB:
+            await DB.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
