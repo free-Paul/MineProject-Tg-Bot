@@ -73,9 +73,14 @@ async def init_db():
         CREATE TABLE IF NOT EXISTS teams (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           title TEXT NOT NULL,
-          creator_id INTEGER NOT NULL
+          creator_id INTEGER NOT NULL,
+          x INTEGER,
+          y INTEGER,
+          z INTEGER
+
         )
         """
+
     )
     # store user flows to survive restarts (simple JSON payload)
     await DB.execute(
@@ -89,6 +94,19 @@ async def init_db():
     )
     await DB.commit()
     logger.info("DB initialized at %s", DB_PATH)
+
+async def set_team_coordinates(team_id: int, x: int, y: int, z: int):
+    await db_execute(
+        "UPDATE teams SET x = ?, y = ?, z = ? WHERE id = ?",
+        (x, y, z, team_id)
+    )
+    await db_commit()
+
+async def get_team_coordinates(team_id: int):
+    return await db_fetchone(
+        "SELECT x, y, z FROM teams WHERE id = ?",
+        (team_id,)
+    )
 
 
 def is_admin(tg_id: int) -> bool:
@@ -380,7 +398,7 @@ async def cb_menu(call: CallbackQuery):
         return
 
     if action == "create":
-        await set_user_flow(tg_id, "create_team", {})
+        await set_user_flow(tg_id, "create_team_title", {})
         text = "<b>Создать команду</b>\n\nОтправьте название команды (максимум 60 символов)."
         await send_or_edit_menu(chat_id, tg_id, text, build_cancel_back())
         await call.answer()
@@ -412,7 +430,15 @@ async def cb_menu(call: CallbackQuery):
             return
         members = await team_members(team_id)
         title = await get_team_title(team_id)
-        lines = [f"<b>Команда:</b> {title}\n"]
+        coords = await get_team_coordinates(team_id)
+        coord_line = (
+            f"📍 Координаты замка: <code>{coords[0]} {coords[1]} {coords[2]}</code>\n"
+            if coords and coords[0] is not None else
+            "📍 Координаты замка: не заданы\n"
+        )
+
+        lines = [f"<b>Команда:</b> {title}", coord_line]
+
         for idx, (member_tg, display_name) in enumerate(members, start=1):
             try:
                 member = await bot.get_chat(member_tg)
@@ -423,9 +449,20 @@ async def cb_menu(call: CallbackQuery):
         text = "\n".join(lines)
         kb = InlineKeyboardBuilder()
         kb.button(text="◀️ Назад", callback_data="menu:main")
+
+        # кнопка изменения координат — ТОЛЬКО ДЛЯ КАПИТАНА
+        row = await db_fetchone("SELECT creator_id FROM teams WHERE id = ?", (team_id,))
+        if row and row[0] == tg_id:
+            kb.button(text="📍 Изменить координаты", callback_data="team:coords")
+
         if len(members) < 2 and await user_team_id(tg_id) == team_id:
-            kb.button(text="Поделиться кодом (скопировать название команды)", callback_data="team:share")
+            kb.button(
+                text="Поделиться кодом (скопировать название команды)",
+                callback_data="team:share"
+            )
+
         kb.button(text="🚪 Покинуть команду", callback_data="team:leave")
+
         await send_or_edit_menu(chat_id, tg_id, text, kb.as_markup())
         await call.answer()
         return
@@ -548,6 +585,8 @@ async def handle_flows(message: Message):
             pass
 
     if not flow:
+        await safe_delete()
+
         if tg_id in user_menu_message:
             await send_or_edit_menu(
                 message.chat.id,
@@ -557,7 +596,7 @@ async def handle_flows(message: Message):
             )
             return
 
-        await message.reply("Напишите /start для начала.")
+        await message.answer("Напишите /start для начала.")
         return
 
     text = (message.text or "").strip()
@@ -596,19 +635,99 @@ async def handle_flows(message: Message):
         )
         return
 
-    # ================== СОЗДАНИЕ КОМАНДЫ ==================
-    if action == "create_team":
-        title = (text or "Без названия")[:60]
+    # ================== СОЗДАНИЕ КОМАНДЫ: НАЗВАНИЕ ==================
+    if action == "create_team_title":
+        title = text[:60]
+        await safe_delete()
 
+        await set_user_flow(tg_id, "create_team_coords", {"title": title})
+
+        await send_or_edit_menu(
+            message.chat.id,
+            tg_id,
+            "<b>Координаты замка</b>\n\nВведите координаты в формате:\n<code>X Y Z</code>",
+            build_cancel_back()
+        )
+        return
+
+    # ================== СОЗДАНИЕ КОМАНДЫ: КООРДИНАТЫ ==================
+    if action == "create_team_coords":
+        parts = text.split()
+        if len(parts) != 3:
+            await safe_delete()
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>Ошибка</b>\n\nВведите координаты строго в формате:\n<code>X Y Z</code>",
+                build_cancel_back()
+            )
+            return
+
+        try:
+            x, y, z = map(int, parts)
+        except ValueError:
+            await safe_delete()
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>Ошибка</b>\n\nКоординаты должны быть целыми числами.",
+                build_cancel_back()
+            )
+            return
+
+        title = flow.get("title", "Без названия")
         await safe_delete()
 
         team_id = await create_team(title, tg_id)
+        await set_team_coordinates(team_id, x, y, z)
         await pop_user_flow(tg_id)
 
         await send_or_edit_menu(
             message.chat.id,
             tg_id,
-            f"Команда создана: <b>{title}</b>\nВы — капитан.",
+            (
+                f"🏰 Команда создана: <b>{title}</b>\n"
+                f"📍 Координаты: <code>{x} {y} {z}</code>\n"
+                f"Вы — капитан."
+            ),
+            await build_main_menu_dynamic(tg_id)
+        )
+        return
+
+    # ================== ИЗМЕНЕНИЕ КООРДИНАТ ==================
+    if action == "change_team_coords":
+        parts = text.split()
+        if len(parts) != 3:
+            await safe_delete()
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>Ошибка</b>\n\nВведите координаты строго в формате:\n<code>X Y Z</code>",
+                build_cancel_back()
+            )
+            return
+
+        try:
+            x, y, z = map(int, parts)
+        except ValueError:
+            await safe_delete()
+            await send_or_edit_menu(
+                message.chat.id,
+                tg_id,
+                "<b>Ошибка</b>\n\nКоординаты должны быть целыми числами.",
+                build_cancel_back()
+            )
+            return
+
+        team_id = flow["team_id"]
+        await set_team_coordinates(team_id, x, y, z)
+        await pop_user_flow(tg_id)
+        await safe_delete()
+
+        await send_or_edit_menu(
+            message.chat.id,
+            tg_id,
+            f"📍 Координаты обновлены:\n<code>{x} {y} {z}</code>",
             await build_main_menu_dynamic(tg_id)
         )
         return
@@ -771,6 +890,40 @@ async def cb_team_share(call: CallbackQuery):
     await call.answer("Копируйте название команды, чтобы дать партнёру.", show_alert=True)
     chat_id = call.message.chat.id if call.message and call.message.chat else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
     await send_or_edit_menu(chat_id, tg_id, f"<b>Код (название) команды:</b> {title}", build_cancel_back())
+
+@router.callback_query(F.data == "team:coords")
+async def cb_team_coords(call: CallbackQuery):
+    await _maybe_delete_callback_message(call)
+
+    tg_id = call.from_user.id
+    team_id = await user_team_id(tg_id)
+
+    if not team_id:
+        await call.answer("Вы не в команде.", show_alert=True)
+        return
+
+    # проверка капитана
+    row = await db_fetchone("SELECT creator_id FROM teams WHERE id = ?", (team_id,))
+    if not row or row[0] != tg_id:
+        await call.answer("Только капитан может менять координаты.", show_alert=True)
+        return
+
+    await set_user_flow(tg_id, "change_team_coords", {"team_id": team_id})
+
+    chat_id = (
+        call.message.chat.id
+        if call.message and call.message.chat
+        else user_menu_message.get(tg_id, {}).get("chat_id", tg_id)
+    )
+
+    await send_or_edit_menu(
+        chat_id,
+        tg_id,
+        "<b>Изменение координат замка</b>\n\nВведите координаты в формате:\n<code>X Y Z</code>",
+        build_cancel_back()
+    )
+
+    await call.answer()
 
 # ---------- Leave team with confirmation (race-safe) ----------
 @router.callback_query(F.data == "team:leave")
