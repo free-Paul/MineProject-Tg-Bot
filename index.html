@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Minecraft Contest</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+  <!-- ===== PAGE COUNTER ===== -->
+  <div class="page-indicator">
+    <span id="page-current">1</span>/<span id="page-total">5</span>
+  </div>
+
+  <section id="block1" class="parallax">
+    <div class="overlay"></div>
+    <div class="content">
+      <h1>Minecraft Конкурс</h1>
+      <p>
+        Мы запускаем Minecraft-сервер и объявляем конкурс на лучшую постройку зимнего замка.
+        Участники объединяются в команды по 2 человека, исследуют мир, выполняют задания
+        и создают уникальные архитектурные проекты.
+        <br><br>
+        Регистрация, создание и управление командами происходят через Telegram-бота,
+        а вся актуальная информация доступна на этом сайте.
+      </p>
+    </div>
+  </section>
+
+  <section id="block2" class="parallax">
+    <div class="overlay"></div>
+    <div class="content">
+      <h1>Игровой мир и механики</h1>
+      <p>
+        В мире сервера существует административная деревня, расположенная по координатам:
+        <br> X: 0 | Y: 0 | Z: 0
+      </p>
+      <p>
+        В административной деревне вам предстоит взаимодействовать с миром не только как
+        строителям, но и как исследователям. Здесь вы сможете брать задания, изучать
+        окружающие территории и выполнять поручения.
+        <br><br>
+        Во время прохождения заданий вы будете находить ресурсы, которые помогут в строительстве.
+      </p>
+    </div>
+  </section>
+
+  <section id="block3" class="parallax">
+    <div class="overlay"></div>
+    <div class="content">
+      <h1>Уже зарегистрировались</h1>
+
+      <div class="table-wrapper">
+        <table>
+          <thead>
+          <tr>
+            <th>ID</th>
+            <th>Команда</th>
+            <th>Участники</th>
+            <th>Кол-во</th>
+            <th>Координаты замка</th>
+          </tr>
+          </thead>
+          <tbody id="teams"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="block4" class="parallax">
+    <div class="overlay"></div>
+    <div class="content">
+      <h1>Часто задаваемые вопросы (FAQ)</h1>
+
+      <div class="faq">
+        <details class="faq-item">
+          <summary>1. Кто может участвовать?</summary>
+          <p>Участвовать в конкурсе могут только студенты колледжа.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary>2. В какой версии Minecraft проходит конкурс?</summary>
+          <p>Версия Minecraft: <strong>1.21.10 Forge</strong>.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary>3. Необходимые моды</summary>
+          <p>
+            Все необходимые моды находятся в архиве для скачивания.<br>
+            <a href="#" style="color:#6cff6c; text-decoration: underline;">
+              Скачать архив с модами
+            </a>
+          </p>
+        </details>
+
+        <details class="faq-item">
+          <summary>4. Как выбирают победителя?</summary>
+          <p>
+            Победители определяются по итогам судейства жюри.
+            Оцениваются креативность, сложность и качество выполнения задания.
+          </p>
+        </details>
+
+        <details class="faq-item">
+          <summary>5. IP и пароль сервера</summary>
+          <p>IP: <strong>000.000.000.000</strong></p>
+          <p>Пароль: <strong>qwerty123</strong></p>
+        </details>
+
+        <details class="faq-item">
+          <summary>6. Когда будут результаты?</summary>
+          <p>
+            Результаты конкурса будут опубликованы через <strong>3 дня</strong>
+            после его завершения.
+          </p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section id="block5" class="parallax">
+    <div class="overlay"></div>
+    <div class="content">
+      <h1>Участие</h1>
+      <p>Зарегистрируйся и стань частью легенды Minecraft</p>
+    </div>
+  </section>
+
+  <script>
+    const sections = [...document.querySelectorAll('section')];
+    const currentEl = document.getElementById('page-current');
+    const totalEl = document.getElementById('page-total');
+
+    let currentIndex = 0;
+    let isAnimating = false;
+
+    totalEl.textContent = sections.length;
+
+    function updateIndicator() {
+      currentEl.textContent = currentIndex + 1;
+    }
+
+    function scrollToSection(index) {
+      if (index < 0 || index >= sections.length) return;
+      isAnimating = true;
+      currentIndex = index;
+      updateIndicator();
+
+      sections[index].scrollIntoView({
+        behavior: 'smooth',
+        block: 'start'
+      });
+
+      setTimeout(() => isAnimating = false, 900);
+    }
+
+    window.addEventListener('wheel', (e) => {
+      if (isAnimating) return;
+
+      if (e.deltaY > 0) scrollToSection(currentIndex + 1);
+      if (e.deltaY < 0) scrollToSection(currentIndex - 1);
+    }, { passive: true });
+
+    window.addEventListener('keydown', (e) => {
+      if (isAnimating) return;
+
+      if (e.key === 'ArrowDown') scrollToSection(currentIndex + 1);
+      if (e.key === 'ArrowUp') scrollToSection(currentIndex - 1);
+    });
+  </script>
+
+  <script src="/static/app.js"></script>
+
+</body>
+</html>

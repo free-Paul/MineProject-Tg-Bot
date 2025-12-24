@@ -1,0 +1,202 @@
+/* ===== RESET ===== */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+/* ===== BASE ===== */
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-family: 'Montserrat', sans-serif;
+  background: #0b0f14;
+  color: #e6e6e6;
+  overflow: hidden;
+  scroll-snap-type: y mandatory;
+  overflow-x: hidden;
+}
+
+/* ===== SECTIONS ===== */
+section {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  scroll-snap-align: start;
+}
+
+.parallax {
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+}
+
+/* ===== OVERLAY ===== */
+.overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.65);
+}
+
+/* ===== CONTENT ===== */
+.content {
+  position: relative;
+  z-index: 2;
+  max-width: 900px;
+  padding: 40px;
+  text-align: center;
+  backdrop-filter: blur(4px);
+}
+
+/* ===== TEXT ===== */
+h1 {
+  margin-bottom: 20px;
+  font-size: 3rem;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+}
+
+p {
+  max-width: 700px;
+  margin: 0 auto 20px;
+  font-size: 1.2rem;
+  line-height: 1.7;
+  opacity: 0.9;
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: auto;
+}
+
+/* ===== TABLE (VISIBLE ALWAYS) ===== */
+.table-wrapper {
+  max-height: 260px;          /* ≈ 5 строк */
+  overflow-y: auto;
+  border-radius: 10px;
+}
+
+/* ===== TABLE STYLE ===== */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  color: #e6e6e6;
+}
+
+th,
+td {
+  padding: 12px;
+  text-align: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+th {
+  background: rgba(0, 0, 0, 0.6);
+  font-weight: 600;
+  position: sticky;
+  top: 0; /* шапка всегда видна */
+}
+
+tbody tr:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* ===== SCROLLBAR ===== */
+.table-wrapper::-webkit-scrollbar {
+  width: 8px;
+}
+
+.table-wrapper::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.table-wrapper::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.3);
+  border-radius: 4px;
+}
+
+/* ===== FAQ ===== */
+.faq {
+  max-width: 800px;
+  margin: 0 auto;
+  text-align: left;
+}
+
+.faq-item {
+  background: rgba(0, 0, 0, 0.6);
+  border-radius: 10px;
+  padding: 15px 20px;
+  margin-bottom: 15px;
+}
+
+.faq-item summary {
+  cursor: pointer;
+  font-size: 1.1rem;
+  font-weight: 600;
+  list-style: none;
+}
+
+.faq-item summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-item p {
+  margin-top: 12px;
+  font-size: 1rem;
+  line-height: 1.6;
+  text-align: justify;
+}
+
+.faq-item[open] {
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.page-indicator {
+  position: fixed;
+  bottom: 20px;
+  right: 30px;
+  z-index: 1000;
+  font-size: 0.95rem;
+  letter-spacing: 1px;
+  color: rgba(255, 255, 255, 0.7);
+  user-select: none;
+}
+
+/* ===== BACKGROUNDS ===== */
+#block1 {
+  background-image: url('https://wallpaper.forfun.com/fetch/bc/bc65473179950c1633c126c375fd998b.jpeg');
+}
+
+#block2 {
+  background-image: url('https://avatars.mds.yandex.net/i?id=aa5e196a7d5607a98cec3ef5ceaa6362_l-10534377-images-thumbs&n=13');
+}
+
+#block3 {
+  background-image: url('https://images.squarespace-cdn.com/content/v1/5971ce3b15d5dbd23f753394/1538051413717-OLLTO35J2M7DEN9HJ7KM/noxcrew-minecraft-Winter-Mini-Games-Festival-night.png');
+}
+
+#block4 {
+  background-image: url('https://coop-land.ru/uploads/posts/2021-12/1640121961_15203139-icelake_xl.png');
+}
+
+#block5 {
+  background-image: url('https://preview.redd.it/i-made-the-soothing-scenes-fireplace-room-v0-i2wycsk47l6a1.png?width=1920&format=png&auto=webp&s=b4a0a61f2f4b01416327254f915ff12a456329d4');
+}
+
+/* ===== MOBILE ===== */
+@media (max-width: 768px) {
+  body {
+    overflow-y: auto;
+  }
+
+  h1 {
+    font-size: 2rem;
+  }
+
+  p {
+    font-size: 1rem;
+  }
+}
