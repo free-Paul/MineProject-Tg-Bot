@@ -1,0 +1,6 @@
+aiogram
+aiosqlite
+python-dotenv
+fastapi
+uvicorn
+jinja2
